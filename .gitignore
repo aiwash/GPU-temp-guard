@@ -1,0 +1,4 @@
+config.json
+_tray_*.ico
+__pycache__/
+*.pyc
