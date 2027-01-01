@@ -1,5 +1,7 @@
 # GPU Temp Guard dependencies
 # Everything else used by gpu_temp_guard.py is Python standard library
-# (ctypes, json, os, shutil, subprocess, sys, threading, time).
+# (json, os, shutil, subprocess, sys, threading, time).
 # Install with:  pip install -r requirements.txt
 Pillow==12.2.0
+pythonnet==3.2.1
+pywin32==312

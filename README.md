@@ -4,9 +4,11 @@ For certain GPU temps, override motherboard fans with user-selected values.
 
 ## Dependencies
 
-Only one external library is needed: **Pillow** (used to draw the tray
-icon). Everything else is Python standard library (`ctypes`, `json`,
-`os`, `shutil`, `subprocess`, `sys`, `threading`, `time`). Install:
+Two external libraries are needed: **Pillow** (draws the tray icon) and
+**pythonnet** (loads LibreHardwareMonitorLib from FanControl for live
+GPU temperature readings). Everything else is Python standard library
+(`ctypes`, `json`, `os`, `shutil`, `subprocess`, `sys`, `threading`,
+`time`). Install:
 
 ```powershell
 pip install -r requirements.txt
@@ -15,8 +17,9 @@ pip install -r requirements.txt
 ## Usage
 
 1. First run: `python gpu_temp_guard.py` — discovers GPU temperature
-   sensors and fans (from FanControl's `userConfig.json`, `nvidia-smi`,
-   and WMI)    and writes `config.json` with a 3-point curve template, a dummy
+   sensors (via LibreHardwareMonitor, falling back to FanControl's
+   `userConfig.json`, `nvidia-smi`, and WMI) and fans, and writes
+   `config.json` with a 3-point curve template, a dummy
    `primary_sensor` (to be replaced with a GPU name from `gpu_sensors`),
    and a dummy `fan_ignore` entry.
 2. Edit `config.json`: set `primary_sensor` to a GPU name from
@@ -37,6 +40,7 @@ pip install -r requirements.txt
 Ignored fans are never touched. Overrides are written to FanControl's
 `userConfig.json` (`ManualControl`) when FanControl is not running;
 otherwise the desired override is logged (dry-run). Live temperature
-reading uses `nvidia-smi` when present; on AMD systems without a
-loadable LibreHardwareMonitor backend the icon shows grey `?` and the
-guard logs that no live reading is available.
+reading uses LibreHardwareMonitor (via pythonnet/coreclr) for the
+selected primary sensor, falling back to `nvidia-smi`. If no backend
+can read the sensor, the icon shows grey `?` and the guard logs that
+no live reading is available.

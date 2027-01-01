@@ -16,13 +16,13 @@ Fan control (motherboard fans only; ignored fans are never touched):
   point 2 <= temp < point 3 -> override to point 2 fan_percent
   temp >= point 3          -> 100%
 
-Live temperature: nvidia-smi when available. Fan overrides are applied
-through FanControl's userConfig.json (ManualControl) when FanControl is
-not running; otherwise the guard logs the desired override (dry-run)
-instead of pretending to control hardware it cannot reach.
+Live temperature: LibreHardwareMonitorLib via pythonnet (coreclr) when
+available, falling back to nvidia-smi. Fan overrides are applied through
+FanControl's userConfig.json (ManualControl) when FanControl is not
+running; otherwise the guard logs the desired override (dry-run) instead
+of pretending to control hardware it cannot reach.
 """
 
-import ctypes
 import json
 import os
 import shutil
@@ -30,11 +30,17 @@ import subprocess
 import sys
 import threading
 import time
-from ctypes import wintypes
+import win32api
+import win32con
+import win32gui
+import winerror
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 FANCONTROL_CONFIG = r"C:\Program Files (x86)\FanControl\Configurations\userConfig.json"
+LHM_FOLDER = r"C:\Program Files (x86)\FanControl"
+LHM_RUNTIME_CONFIG = r"C:\Program Files (x86)\FanControl\Configurations\FanControl.Service.runtimeconfig.json"
+_lhm_computer = None  # persistent LHM session for live readings
 
 # ---------------------------------------------------------------- discovery
 
@@ -50,14 +56,29 @@ def discover_fancontrol():
         gpu_names = discover_wmi_gpus()
         discrete = [n for n in gpu_names if any(k in n for k in ("RX", "GTX", "RTX"))]
         gpu_name = discrete[-1] if discrete else (gpu_names[-1] if gpu_names else None)
+        # GPU temperature sensors only (never fan controls): TemperatureSensors
+        # entries plus the temperature source of each fan curve.
+        seen = set()
+        for entry in fc.get("TemperatureSensors", []):
+            ident = entry.get("Identifier") or ""
+            if ident.startswith("/gpu") and "/temperature/" in ident and ident not in seen:
+                seen.add(ident)
+                sensors.append({
+                    "name": entry.get("NickName") or gpu_name or ident,
+                    "identifier": ident,
+                    "type": "temperature",
+                    "source": "FanControl TemperatureSensors",
+                })
         for curve in fc.get("FanCurves", []):
             src = curve.get("SelectedTempSource") or {}
-            ident = src.get("Identifier")
-            if ident and ident.startswith("/gpu"):
+            ident = src.get("Identifier") or ""
+            if ident.startswith("/gpu") and "/temperature/" in ident and ident not in seen:
+                seen.add(ident)
                 sensors.append({
                     "name": gpu_name or (curve.get("Name") or ident),
                     "identifier": ident,
-                    "source": "FanControl",
+                    "type": "temperature",
+                    "source": "FanControl fan-curve temperature source",
                 })
         for ctrl in fc.get("Controls", []):
             name = ctrl.get("NickName") or ctrl.get("Identifier") or "Fan"
@@ -111,8 +132,84 @@ def discover_wmi_gpus():
         return []
 
 
+def _lhm_open():
+    """Open a LibreHardwareMonitor Computer (GPU + motherboard enabled)."""
+    os.environ["PYTHONNET_RUNTIME"] = "coreclr"
+    os.environ["PYTHONNET_CORECLR_RUNTIME_CONFIG"] = LHM_RUNTIME_CONFIG
+    import clr
+    skip = {"ADLXBindings.dll", "ADLXWrapper.dll", "HidSharp.dll",
+            "libMonoPosixHelper.dll", "Mono.Posix.NETStandard.dll"}
+    for dll in sorted(os.listdir(LHM_FOLDER)):
+        if dll.endswith(".dll") and dll not in skip:
+            try:
+                clr.AddReference(os.path.join(LHM_FOLDER, dll))
+            except Exception:
+                pass
+    import System
+    asm = System.Reflection.Assembly.LoadFrom(
+        os.path.join(LHM_FOLDER, "LibreHardwareMonitorLib.dll"))
+    try:
+        types = asm.GetTypes()
+    except System.Reflection.ReflectionTypeLoadException as exc:
+        types = [t for t in exc.Types if t is not None]
+    computer_type = next(
+        (t for t in types
+         if t.FullName == "LibreHardwareMonitor.Hardware.Computer"), None)
+    if computer_type is None:
+        raise RuntimeError("LibreHardwareMonitor.Hardware.Computer not found")
+    computer = System.Activator.CreateInstance(computer_type)
+    computer.IsGpuEnabled = True
+    computer.IsMotherboardEnabled = True
+    computer.Open()
+    return computer
+
+
+def _lhm_gpu_temps(computer):
+    """Yield (hardware_name, sensor_name, value) for GPU temperature sensors."""
+    seen = set()
+    out = []
+    stack = list(computer.Hardware)
+    while stack:
+        hw = stack.pop()
+        if id(hw) in seen:
+            continue
+        seen.add(id(hw))
+        stack.extend(hw.SubHardware)
+        if "Gpu" not in str(hw.HardwareType):
+            continue
+        try:
+            hw.Update()
+        except Exception:
+            pass
+        for sensor in hw.Sensors:
+            if str(sensor.SensorType) == "Temperature":
+                out.append((hw.Name, sensor.Name, sensor.Value))
+    return out
+
+
+def discover_lhm():
+    """Enumerate GPU temperature sensors via LibreHardwareMonitor."""
+    try:
+        computer = _lhm_open()
+        try:
+            return [{
+                "name": f"{hw_name} - {sensor_name}",
+                "identifier": f"{hw_name}::{sensor_name}",
+                "type": "temperature",
+                "source": "LibreHardwareMonitor",
+            } for hw_name, sensor_name, _ in _lhm_gpu_temps(computer)]
+        finally:
+            computer.Close()
+    except Exception as exc:
+        print(f"[discovery] LibreHardwareMonitor unavailable: {exc}")
+        return []
+
+
 def discover():
-    sensors, fans = discover_fancontrol()
+    sensors = discover_lhm()
+    fc_sensors, fans = discover_fancontrol()
+    if not sensors:  # LHM is authoritative; FanControl only as fallback
+        sensors = fc_sensors
     n_sensors, n_fans = discover_nvidia()
     for s in n_sensors:
         if s["identifier"] not in {x["identifier"] for x in sensors}:
@@ -190,8 +287,32 @@ def validate(config):
 
 # ---------------------------------------------------------------- live reading
 
+def _lhm_read(config):
+    """Read the primary sensor via a persistent LibreHardwareMonitor session."""
+    global _lhm_computer
+    if _lhm_computer is None:
+        try:
+            _lhm_computer = _lhm_open()
+        except Exception as exc:
+            _lhm_computer = False  # do not retry every poll
+            return None, f"LibreHardwareMonitor unavailable: {exc}"
+    if _lhm_computer is False:
+        return None, "LibreHardwareMonitor unavailable"
+    primary = config.get("primary_sensor")
+    for hw_name, sensor_name, value in _lhm_gpu_temps(_lhm_computer):
+        if value is None:
+            continue
+        if f"{hw_name}::{sensor_name}" == primary or \
+                f"{hw_name} - {sensor_name}" == primary:
+            return float(value), "LibreHardwareMonitor"
+    return None, f"primary sensor {primary!r} not found in LibreHardwareMonitor"
+
+
 def read_primary_temp(config):
     """Return (temp_c, source) or (None, reason)."""
+    temp, source = _lhm_read(config)
+    if temp is not None:
+        return temp, source
     exe = shutil.which("nvidia-smi")
     if exe:
         try:
@@ -202,8 +323,7 @@ def read_primary_temp(config):
                 return float(out.stdout.strip()), "nvidia-smi"
         except Exception as exc:
             return None, f"nvidia-smi failed: {exc}"
-    return None, "no live temperature backend (nvidia-smi not found; " \
-                 "AMD sensors need LibreHardwareMonitor, which is not loadable here)"
+    return None, f"no live temperature reading ({source}; nvidia-smi not found)"
 
 
 def fancontrol_running():
@@ -263,102 +383,109 @@ def decide(config, temp):
 
 # ---------------------------------------------------------------- tray icon
 
-def make_icon_path(colour, label):
-    from PIL import Image, ImageDraw, ImageFont
+def make_icon_path(colour):
+    from PIL import Image, ImageDraw
     colours = {"green": (0x2e, 0xcc, 0x3a), "yellow": (0xd9, 0xbf, 0x1a),
                "red": (0xcc, 0x2e, 0x2e), "grey": (0x88, 0x88, 0x88)}
     img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.ellipse((1, 1, 31, 31), fill=colours[colour], outline=(255, 255, 255))
-    try:
-        font = ImageFont.load_default()
-    except Exception:
-        font = None
-    d.text((16, 16), label, fill=(255, 255, 255), anchor="mm", font=font)
-    safe = "".join(c if c.isalnum() else "_" for c in label)
-    path = os.path.join(BASE_DIR, f"_tray_{colour}_{safe}.ico")
-    img.save(path, format="ICO", sizes=[(32, 32)])
+    # Chip: rounded body in the band colour, white outline, inner square.
+    d.rounded_rectangle((3, 5, 29, 27), radius=3, fill=colours[colour],
+                        outline=(255, 255, 255), width=1)
+    d.rectangle((11, 11, 21, 21), fill=(255, 255, 255))
+    path = os.path.join(BASE_DIR, f"_tray_{colour}.ico")
+    # RGB (not RGBA): Pillow writes BMP-based ICOs, which LoadImageW accepts;
+    # RGBA produces PNG-based ICOs with a malformed header.
+    img.convert("RGB").save(path, format="ICO", sizes=[(32, 32)])
     return path
 
 
 class Tray:
     def __init__(self):
-        self.user32 = ctypes.windll.user32
-        self.hwnd = self._make_window()
         self.hicon = None
         self.state = None
+        self.state_colour = None
         self.stop = threading.Event()
-
-    def _make_window(self):
-        WNDCLASS = ctypes.Structure
-        class WNDCLASS(ctypes.Structure):
-            _fields_ = [("style", wintypes.DWORD), ("lpfnWndProc", ctypes.c_void_p),
-                        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
-                        ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON),
-                        ("hCursor", wintypes.HCURSOR), ("hbrBackground", wintypes.HBRUSH),
-                        ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
-        def wndproc(h, msg, w, l):
-            if msg == 0x0204:  # WM_RBUTTONUP
-                self._show_menu()
-            return 0
-        cb = ctypes.WINFUNCTYPE(ctypes.c_long, wintypes.HWND, wintypes.UINT,
-                                wintypes.WPARAM, wintypes.LPARAM)(wndproc)
-        self._cb = cb
-        wc = WNDCLASS(0, ctypes.cast(cb, ctypes.c_void_p), 0, 0, 0, 0, 0, 0,
-                      None, "GpuTempGuardWindow")
-        self.user32.RegisterClassW(ctypes.byref(wc))
-        return self.user32.CreateWindowExW(0, "GpuTempGuardWindow", "GPU Temp Guard",
-                                          0, 0, 0, 0, 0, 0, 0, 0, None)
+        self.message_map = {
+            win32con.WM_DESTROY: self._on_destroy,
+            win32con.WM_COMMAND: self._on_command,
+            win32con.WM_USER + 20: self._on_taskbar_notify,
+        }
+        wc = win32gui.WNDCLASS()
+        self.hinst = wc.hInstance = win32api.GetModuleHandle(None)
+        wc.lpszClassName = "gpu-temp-guard"
+        wc.style = win32con.CS_VREDRAW | win32con.CS_HREDRAW
+        wc.hCursor = win32api.LoadCursor(0, win32con.IDC_ARROW)
+        wc.hbrBackground = win32con.COLOR_WINDOW
+        wc.lpfnWndProc = self.message_map
+        try:
+            win32gui.RegisterClass(wc)
+        except win32gui.error as err:
+            if err.winerror != winerror.ERROR_CLASS_ALREADY_EXISTS:
+                raise
+        self.hwnd = win32gui.CreateWindow(
+            wc.lpszClassName, "gpu-temp-guard",
+            win32con.WS_OVERLAPPED | win32con.WS_SYSMENU,
+            0, 0, win32con.CW_USEDEFAULT, win32con.CW_USEDEFAULT,
+            0, 0, self.hinst, None)
+        win32gui.UpdateWindow(self.hwnd)
 
     def _notify(self, command, icon=None, tooltip=""):
-        class NOTIFYICONDATA(ctypes.Structure):
-            _fields_ = [("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND),
-                        ("uID", wintypes.UINT), ("uFlags", wintypes.UINT),
-                        ("uMessage", wintypes.UINT), ("hIcon", wintypes.HICON),
-                        ("szTip", wintypes.WCHAR * 128), ("dwState", wintypes.DWORD),
-                        ("dwItem", wintypes.DWORD), ("hBalloon", wintypes.HWND),
-                        ("szInfo", wintypes.WCHAR * 256), ("szInfoTitle", wintypes.WCHAR * 64),
-                        ("dwInfoFlags", wintypes.DWORD)]
-        nid = NOTIFYICONDATA(ctypes.sizeof(NOTIFYICONDATA), self.hwnd, 1,
-                             0x4 if icon else 0, 0, icon or 0, tooltip, 0, 0, 0,
-                             "", "", 0)
-        ctypes.windll.shell32.Shell_NotifyIconW(command, ctypes.byref(nid))
+        if command == win32gui.NIM_DELETE:
+            nid = (self.hwnd, 0)
+        else:
+            flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP
+            nid = (self.hwnd, 0, flags, win32con.WM_USER + 20, icon, tooltip)
+        try:
+            win32gui.Shell_NotifyIcon(command, nid)
+        except win32gui.error as exc:
+            print(f"[tray] Shell_NotifyIcon({command}) failed: {exc}")
 
-    def set_icon(self, colour, label, tooltip):
-        if (colour, label) == self.state:
+    def set_icon(self, colour, tooltip):
+        if (colour, tooltip) == self.state:
             return
-        self.state = (colour, label)
-        path = make_icon_path(colour, label)
-        hicon = self.user32.LoadImageW(0, path, 0x3, 32, 32, 0x10)
-        if not hicon:
+        self.state = (colour, tooltip)
+        if colour == self.state_colour and self.hicon:
+            # Same chip, only the hover hint (temperature) changed.
+            self._notify(win32gui.NIM_MODIFY, self.hicon, tooltip)
             return
+        self.state_colour = colour
+        path = make_icon_path(colour)
+        try:
+            hicon = win32gui.LoadImage(self.hinst, path, win32con.IMAGE_ICON,
+                                       0, 0, win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE)
+        except win32gui.error:
+            hicon = win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
         old = self.hicon
         self.hicon = hicon
-        self._notify(2 if old else 1, hicon, tooltip)  # MODIFY / ADD
+        self._notify(win32gui.NIM_MODIFY if old else win32gui.NIM_ADD, hicon, tooltip)
         if old:
-            self.user32.DestroyIcon(old)
+            win32gui.DestroyIcon(old)
 
-    def _show_menu(self):
-        menu = self.user32.CreatePopupMenu()
-        self.user32.AppendMenuW(menu, 0x400, 1, "Exit")
-        self.user32.SetForegroundWindow(self.hwnd)
-        px, py = ctypes.c_int(), ctypes.c_int()
-        self.user32.GetCursorPos(ctypes.byref(px), ctypes.byref(py))
-        self.user32.TrackPopupMenu(menu, 0x0, px.value, py.value, 0, self.hwnd, None)
-        self.user32.DestroyMenu(menu)
-        self.stop.set()
+    def _on_taskbar_notify(self, hwnd, msg, wparam, lparam):
+        if lparam == win32con.WM_RBUTTONUP:
+            menu = win32gui.CreatePopupMenu()
+            win32gui.AppendMenu(menu, win32con.MF_STRING, 1, "Exit")
+            pos = win32gui.GetCursorPos()
+            win32gui.SetForegroundWindow(self.hwnd)
+            win32gui.TrackPopupMenu(menu, win32con.TPM_LEFTALIGN,
+                                    pos[0], pos[1], 0, self.hwnd, None)
+            win32gui.PostMessage(self.hwnd, win32con.WM_NULL, 0, 0)
+        return 1
+
+    def _on_command(self, hwnd, msg, wparam, lparam):
+        if win32api.LOWORD(wparam) == 1:
+            self.stop.set()
+            win32gui.DestroyWindow(self.hwnd)
+        return 1
+
+    def _on_destroy(self, hwnd, msg, wparam, lparam):
+        self._notify(win32gui.NIM_DELETE)
+        win32gui.PostQuitMessage(0)
+        return 1
 
     def run(self):
-        self._notify(1, None, "GPU Temp Guard")
-        while not self.stop.is_set():
-            msg = wintypes.MSG()
-            if self.user32.PeekMessageW(ctypes.byref(msg), 0, 0, 0xFFFFFFFF, 0):
-                self.user32.TranslateMessage(ctypes.byref(msg))
-                self.user32.DispatchMessageW(ctypes.byref(msg))
-            time.sleep(0.05)
-        if self.hicon:
-            self.user32.DestroyIcon(self.hicon)
-        self._notify(4)  # NIM_DELETE
+        win32gui.PumpMessages()
 
 
 def run_guard(config):
@@ -366,15 +493,15 @@ def run_guard(config):
     last_override = object()
 
     def poll():
+        nonlocal last_override
         while not tray.stop.is_set():
             temp, source = read_primary_temp(config)
             if temp is None:
                 print(f"[guard] no live reading: {source}")
-                tray.set_icon("grey", "?", f"GPU Temp Guard - {source}")
+                tray.set_icon("grey", f"GPU Temp Guard - {source}")
             else:
                 percent, colour = decide(config, temp)
-                tray.set_icon(colour, str(int(temp)),
-                              f"{config['primary_sensor']}: {temp:.0f}°C")
+                tray.set_icon(colour, f"{config['primary_sensor']}: {temp:.0f}°C")
                 if percent != last_override:
                     apply_override(config, percent)
                     last_override = percent
