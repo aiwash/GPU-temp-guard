@@ -37,6 +37,17 @@ pip install -r requirements.txt
 - Point 2 to point 3: override to point 2 `fan_percent`.
 - At/above point 3: 100%.
 
+## Fan test
+
+Double-click `run-test-fans.bat` (or run `python test_fans.py`) to open a console, set every fan in `config.json`
+(excluding `fan_ignore`) to the highest `fan_percent` in the curve.
+It controls fans directly via LibreHardwareMonitorLib (the library
+FanControl uses) — no FanControl GUI is started. The bat elevates
+Python so motherboard fan controls are visible. Close the console
+(or press Ctrl+C) to stop; the fans are released back to motherboard
+auto control. A detached watchdog also releases them if the console
+is closed abruptly (which kills Python without running its cleanup).
+
 Ignored fans are never touched. Overrides are written to FanControl's
 `userConfig.json` (`ManualControl`) when FanControl is not running;
 otherwise the desired override is logged (dry-run). Live temperature
